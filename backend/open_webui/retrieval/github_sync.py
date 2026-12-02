@@ -37,6 +37,7 @@ from fnmatch import fnmatch
 from typing import Any, Optional
 import httpx
 
+from open_webui.config import STORAGE_PROVIDER
 from open_webui.internal.db import get_async_db_context
 from open_webui.models.config import Config
 from open_webui.models.files import Files, FileForm
@@ -427,6 +428,25 @@ class GithubSyncClient:
         return resp
 
 
+def _stored_file_available(file) -> bool:
+    """True when the file's stored bytes can still be read.
+
+    A file row can outlive its bytes: a restored database, a storage volume
+    that was not persisted, an upload deleted outside the app. The sync
+    must not keep reporting such a file as unchanged, because nothing can
+    embed it. Only checked for local storage - for a cloud provider every
+    check would be a download, and a missing object surfaces on use.
+    """
+    if not getattr(file, 'path', None):
+        return False
+    if STORAGE_PROVIDER != 'local':
+        return True
+    try:
+        return os.path.exists(Storage.get_file(file.path))
+    except Exception:
+        return False
+
+
 async def ensure_github_directory(knowledge_id: str, owner: str, repo: str, branch: str, user_id: str):
     """Get-or-create a root-level KB directory labelled github/{owner}/{repo}@{branch}.
 
@@ -526,6 +546,7 @@ async def sync_github_source(app, source: KnowledgeGithubSourceModel) -> dict:
             'updated': 0,
             'removed': 0,
             'unchanged': 0,
+            'repaired': 0,
             'skipped_size': 0,
             'skipped_ext': 0,
             'skipped_deny': 0,
@@ -687,8 +708,19 @@ async def _sync_github_source_inner(app, source: KnowledgeGithubSourceModel) -> 
                 try:
                     existing = by_repo_path.get(path)
                     if existing and (existing.meta or {}).get('data', {}).get('repo_sha') == blob_sha:
-                        result['unchanged'] += 1
-                        return
+                        if _stored_file_available(existing):
+                            result['unchanged'] += 1
+                            return
+                        # The row is unchanged but its bytes are gone from
+                        # storage, so the embedding worker can never embed
+                        # it. Re-fetch and replace it instead of skipping it
+                        # as unchanged for ever.
+                        result['repaired'] += 1
+                        log.warning(
+                            'GitHub sync %s: %s is unchanged but missing from storage - re-fetching it',
+                            source.id,
+                            path,
+                        )
 
                     resp = await client.fetch_raw(owner, repo, branch, path)
                     if resp.status_code != 200:

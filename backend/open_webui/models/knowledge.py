@@ -9,6 +9,7 @@ from open_webui.models.comments import delete_resource_comments
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
 from open_webui.models.config import Config
+from open_webui.utils.misc import MISSING_SOURCE_FILE_ERROR
 from open_webui.models.files import (
     File,
     FileMetadataResponse,
@@ -975,7 +976,8 @@ class KnowledgeTable:
         Used to recover files that failed before the retry policy existed
         (legacy rows have attempts IS NULL) and to retry files that failed
         while the worker was down. Files that already exhausted their
-        attempts are left alone.
+        attempts are left alone. Links whose stored file is missing from storage
+        are left alone too (only the manual retry re-queues them).
 
         Returns the number of links re-queued.
         """
@@ -986,6 +988,11 @@ class KnowledgeTable:
                     .filter(
                         KnowledgeFile.status == 'failed',
                         (KnowledgeFile.attempts.is_(None)) | (KnowledgeFile.attempts < max_attempts),
+                        # A link whose stored file is missing from storage is
+                        # left for the manual retry endpoint: no automatic
+                        # retry can succeed until the bytes are restored.
+                        KnowledgeFile.error.is_(None)
+                        | ~func.coalesce(KnowledgeFile.error, '').startswith(MISSING_SOURCE_FILE_ERROR),
                     )
                     .limit(limit)
                 )

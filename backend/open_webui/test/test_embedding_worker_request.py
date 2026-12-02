@@ -156,3 +156,75 @@ def test_the_worker_uses_the_background_request():
 
     assert 'SimpleNamespace(app=app)' not in source
     assert 'BackgroundRequest(app)' in source
+
+
+# --------------------------------------------------------------------------------------
+# A file whose stored bytes are gone
+# --------------------------------------------------------------------------------------
+
+
+def test_a_missing_stored_file_is_recognised_through_the_wrapper_chain():
+    import tempfile
+    from pathlib import Path
+
+    from open_webui.retrieval.loaders.local import TextLoader
+    from open_webui.utils.misc import is_missing_source_file
+
+    # The exact production chain: the loader wraps FileNotFoundError in
+    # RuntimeError, index_file wraps that in HTTPException ... from e.
+    with tempfile.TemporaryDirectory() as tmp:
+        missing = str(Path(tmp) / 'gone.md')
+        try:
+            TextLoader(file_path=missing).load()
+        except RuntimeError as loader_error:
+            try:
+                raise HTTPException(400, 'Error loading') from loader_error
+            except HTTPException as wrapped:
+                assert is_missing_source_file(wrapped)
+                assert is_missing_source_file(loader_error)
+        else:
+            raise AssertionError('the loader should fail on a missing file')
+
+
+def test_an_ordinary_failure_is_not_a_missing_file():
+    from open_webui.utils.misc import is_missing_source_file
+
+    assert not is_missing_source_file(RuntimeError('Error loading /x'))
+    try:
+        raise ValueError('bad') from KeyError('k')
+    except ValueError as exc:
+        assert not is_missing_source_file(exc)
+
+
+def test_worker_and_index_file_handle_a_missing_stored_file():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    worker = (root / 'utils/embedding_worker.py').read_text()
+    retrieval = (root / 'routers/retrieval.py').read_text()
+
+    # The worker marks the link failed once, without spending the attempt budget.
+    i = worker.index('if is_missing_source_file(e):')
+    assert "'failed'" in worker[i : i + 900]
+    assert 'record_embedding_failure' not in worker[i : worker.index('if is_internal_error(e):')]
+    # A file with its text already extracted is not extracted again.
+    assert "!= 'completed' and not has_stored_content" in worker
+    # index_file reports it once without a stack and with a message naming the path.
+    j = retrieval.index('if is_missing_source_file(e):')
+    block = retrieval[j : j + 900]
+    assert 'log.warning' in block and 'log.exception' not in block.split('else:')[0]
+    assert 'missing_source_file_error(file.path)' in block
+    # The periodic sweep leaves such links alone; the manual retry still re-queues them.
+    knowledge_model = (root / 'models/knowledge.py').read_text()
+    i = knowledge_model.index('async def requeue_failed_embeddings_with_budget')
+    sweep = knowledge_model[i : knowledge_model.index('async def requeue_failed_embeddings(', i + 10)]
+    assert 'MISSING_SOURCE_FILE_ERROR' in sweep
+
+
+def test_github_sync_refetches_an_unchanged_file_missing_from_storage():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    sync = (root / 'retrieval/github_sync.py').read_text()
+    assert 'if _stored_file_available(existing):' in sync
+    assert "'repaired': 0" in sync

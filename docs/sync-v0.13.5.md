@@ -209,6 +209,35 @@ fork's API Tools stream wrapper still passed it positionally, so every tool resu
 (files, embeds, MCP app content) were flattened to plain text and an ERROR traceback was
 logged on every tool call. Found by the Docker run; fixed.
 
+### 4.7 A file whose stored bytes are gone
+
+Reported from production after the merge:
+
+```
+WARNING | embedding_worker:_embed_one - Embedding failed for file ab4a4dc6-...: Error loading
+  /app/backend/data/uploads/ab4a4dc6-..._setting-up-fso-applications.md - requeued ... (max 3)
+ERROR   | retrieval:index_file - Error loading /app/backend/data/uploads/...
+  (FileNotFoundError, full traceback - three times in five seconds)
+```
+
+The file's database row exists but its bytes are no longer in storage. Nothing in the fork
+deletes a stored file without also deleting its row, so the bytes went missing outside the
+app (a restored database, a storage volume that was not persisted, a file deleted by hand).
+The code now deals with it instead of hammering it:
+
+- **A file that already has its extracted text is embedded from that text.** The worker no
+  longer insists on re-extracting a file whose text is stored, so missing bytes do not matter
+  when the text was extracted before.
+- **A file with no text and no bytes is marked failed once**, with the reason and the path.
+  No attempt budget is spent, no traceback is logged, the file is kept, and the periodic
+  sweep leaves it alone instead of retrying it forever. The knowledge base's "retry" action
+  re-queues it once the bytes are back.
+- **GitHub sync re-fetches a file that is unchanged but missing from storage**, instead of
+  skipping it as unchanged for ever. It would otherwise never be repaired.
+
+The first time this ran on the test database it was confirmed that the bytes were still on
+disk; the "missing" reading was the test script looking at a container path from the host.
+
 ### 4.6 `ask_user`
 
 No log was supplied for the reported `ask_user` error, so every path was driven against a
@@ -282,6 +311,9 @@ new image.
 | Provider 500 with no Content-Type | readable, structured error |
 | `ask_user`, six paths | §4.6 |
 | Knowledge-base upload through the durable embedding worker | indexed; link `completed`, 0 attempts, no error |
+| Bytes deleted, extracted text kept, chunks removed | re-embedded from the stored text; `completed`, no error |
+| Bytes deleted, no extracted text | one attempt, two WARNING lines naming the path, no traceback; link `failed`, attempts 0, file row kept |
+| Periodic sweep with a missing-file link (15 s sweep, 75 s) | never re-queued; the manual retry re-queues it and it fails once more |
 | Fork endpoints (`/configs/api-tools`, `/configs/base-model-context-windows`, `/configs/rag/vision`, `/chats/config`) | all 200; the fork's compaction and pruning keys are present |
 
 ---

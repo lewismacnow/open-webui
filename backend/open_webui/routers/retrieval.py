@@ -131,6 +131,8 @@ from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.misc import (
     calculate_sha256_string,
     get_client_ip,
+    is_missing_source_file,
+    missing_source_file_error,
     sanitize_text_for_db,
 )
 from pydantic import BaseModel, Field
@@ -1930,8 +1932,21 @@ async def index_file(
                     raise e
 
         except Exception as e:
-            log.exception(e)
-            error = ERROR_MESSAGES.PANDOC_NOT_INSTALLED if 'No pandoc was found' in str(e) else str(e)
+            if is_missing_source_file(e):
+                # The row exists but the stored bytes are gone (a restored
+                # database, a volume that was not persisted, a deleted
+                # upload). Say so once, without a stack: the path is the
+                # whole diagnosis, and the caller sees the same text.
+                log.warning(
+                    'The stored file for %s (%s) is missing from storage: %s',
+                    file.id,
+                    file.filename,
+                    file.path,
+                )
+                error = missing_source_file_error(file.path)
+            else:
+                log.exception(e)
+                error = ERROR_MESSAGES.PANDOC_NOT_INSTALLED if 'No pandoc was found' in str(e) else str(e)
             # Fresh session for error status update.
             async with get_async_db() as session:
                 await Files.update_file_data_by_id(

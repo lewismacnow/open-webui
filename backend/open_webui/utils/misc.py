@@ -124,6 +124,29 @@ def is_internal_error(exc: BaseException) -> bool:
     return isinstance(root_cause(exc), INTERNAL_ERROR_TYPES)
 
 
+# The error text a link carries when its file's bytes are no longer in
+# storage. The periodic failed-embedding sweep leaves such links alone (a
+# retry cannot help until the bytes are restored); the manual retry
+# endpoint re-queues them.
+MISSING_SOURCE_FILE_ERROR = 'The stored file is missing from storage'
+
+
+def missing_source_file_error(path) -> str:
+    return f'{MISSING_SOURCE_FILE_ERROR}: {path}'
+
+
+def is_missing_source_file(exc: BaseException) -> bool:
+    """True when the failure is a stored file that is no longer in storage.
+
+    The loaders wrap a missing file in ``RuntimeError('Error loading ...')``,
+    so the ``FileNotFoundError`` is only reachable through the cause chain.
+    Such a link can never be embedded from its bytes: retrying it at once is
+    pointless, and it is not a statement about the content, so the file is
+    never removed.
+    """
+    return isinstance(root_cause(exc), FileNotFoundError)
+
+
 def is_permanent_rejection(detail: str, markers: Sequence[str]) -> bool:
     """True when the message says the content itself can never be processed.
 

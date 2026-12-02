@@ -28,7 +28,7 @@ from open_webui.models.files import Files
 from open_webui.models.knowledge import Knowledges
 from open_webui.models.users import Users
 from open_webui.routers.retrieval import ProcessFileForm, process_file
-from open_webui.utils.misc import BackgroundRequest, is_internal_error, is_permanent_rejection
+from open_webui.utils.misc import BackgroundRequest, is_internal_error, is_missing_source_file, is_permanent_rejection
 
 log = logging.getLogger(__name__)
 
@@ -178,8 +178,14 @@ async def _embed_one(app, link) -> None:
         # EMPTY_CONTENT when neither chunks nor stored data.content exist -
         # so run the extraction pass first whenever the file is not marked
         # completed, then do the KB copy.
+        #
+        # A file that already has its extracted text stored needs no new
+        # extraction: the KB-copy branch embeds from the stored text when
+        # the per-file chunks are gone. That also covers a file whose bytes
+        # are no longer in storage - the text we already have is enough.
+        has_stored_content = bool((file.data or {}).get('content'))
         async with get_async_db() as db:
-            if (file.data or {}).get('status') != 'completed':
+            if (file.data or {}).get('status') != 'completed' and not has_stored_content:
                 await process_file(
                     request,
                     ProcessFileForm(file_id=link.file_id),
@@ -210,6 +216,30 @@ async def _embed_one(app, link) -> None:
             )
             await Knowledges.set_embedding_status(link.knowledge_id, link.file_id, 'failed', error=str(detail))
             await _remove_failed_file(link)
+            return
+
+        # The file's row exists but its bytes are no longer in storage. This
+        # can succeed neither now nor on an immediate retry, so the link is
+        # marked failed at once with the reason, instead of burning the
+        # attempt budget on three identical failures. The file is kept: it
+        # is not its content that was rejected. It comes back through the
+        # manual retry once the bytes are restored, or - for a synced file -
+        # through the next sync, which re-fetches a file missing from
+        # storage.
+        if is_missing_source_file(e):
+            log.warning(
+                'Embedding failed for file %s in KB %s: its stored file is missing from storage - '
+                'marking it failed and keeping the file: %s',
+                link.file_id,
+                link.knowledge_id,
+                detail,
+            )
+            await Knowledges.set_embedding_status(
+                link.knowledge_id,
+                link.file_id,
+                'failed',
+                error=str(detail),
+            )
             return
 
         # An internal error is a bug on our side, not a statement about the
