@@ -21,13 +21,14 @@ import logging
 import os
 import random
 import time
-from types import SimpleNamespace
 
+from open_webui.constants import ERROR_MESSAGES
 from open_webui.internal.db import get_async_db
 from open_webui.models.files import Files
 from open_webui.models.knowledge import Knowledges
 from open_webui.models.users import Users
 from open_webui.routers.retrieval import ProcessFileForm, process_file
+from open_webui.utils.misc import BackgroundRequest, is_internal_error, is_permanent_rejection
 
 log = logging.getLogger(__name__)
 
@@ -43,15 +44,37 @@ EMBEDDING_RECOVERY_AGE = int(os.getenv('EMBEDDING_RECOVERY_AGE', '600'))
 # Minimum gap between automatic recovery sweeps.
 EMBEDDING_RECOVERY_INTERVAL = int(os.getenv('EMBEDDING_RECOVERY_INTERVAL', '300'))
 
-# How many times a file may fail embedding before it is abandoned (removed
-# from the knowledge base and the file table). Between attempts the file is
-# re-queued at the END of the pending queue, so a transient provider error
-# (rate limit, timeout, provider restart) is retried after the rest of the
-# queue has drained instead of blocking it.
+# How many times a file may fail embedding before the attempt budget is
+# spent. Between attempts the file is re-queued at the END of the pending
+# queue, so a transient provider error (rate limit, timeout, provider
+# restart) is retried after the rest of the queue has drained instead of
+# blocking it. Spending the budget does NOT delete the file: only a
+# permanent content rejection does (see PERMANENT_REJECTION_MARKERS).
 MAX_EMBED_ATTEMPTS = int(os.getenv('EMBEDDING_MAX_ATTEMPTS', '3'))
 # How often to sweep links left in 'failed' (e.g. by a worker crash or a
 # failure recorded before the retry policy existed) back into the queue.
 FAILED_REQUEUE_INTERVAL = int(os.getenv('EMBEDDING_FAILED_REQUEUE_INTERVAL', '300'))
+
+# A file is only removed from the knowledge base when its CONTENT can never
+# be embedded. Everything else - a provider outage, a timeout, a missing
+# dependency, a misconfiguration, or a bug in our own code - is not a
+# permanent rejection, and must never delete a user's file.
+#   - 'duplicate content'          -> ERROR_MESSAGES.DUPLICATE_CONTENT
+#   - the empty-content message    -> ERROR_MESSAGES.EMPTY_CONTENT
+PERMANENT_REJECTION_MARKERS = (
+    'duplicate content',
+    ERROR_MESSAGES.EMPTY_CONTENT.lower(),
+)
+
+
+def _is_permanent_rejection(detail: str) -> bool:
+    """True when the file's content itself can never be embedded."""
+    return is_permanent_rejection(detail, PERMANENT_REJECTION_MARKERS)
+
+
+def _is_duplicate_content(detail: str) -> bool:
+    """True when the same content is already in this knowledge collection."""
+    return 'duplicate content' in str(detail).lower()
 
 
 async def recover_stuck_extractions(app, knowledge_id: str | None = None, ignore_age: bool = False) -> int:
@@ -70,7 +93,7 @@ async def recover_stuck_extractions(app, knowledge_id: str | None = None, ignore
         return 0
 
     log.info(f'Recovering {len(stuck)} stuck extraction(s)')
-    request = SimpleNamespace(app=app)
+    request = BackgroundRequest(app)
     recovered = 0
 
     for file in stuck:
@@ -107,9 +130,12 @@ async def recover_stuck_extractions(app, knowledge_id: str | None = None, ignore
 
 async def _embed_one(app, link) -> None:
     """Embed a single claimed link into its knowledge-base collection."""
-    # process_file only ever reads ``request.app.state`` — a light shim avoids
-    # constructing a full ASGI request.
-    request = SimpleNamespace(app=app)
+    # The ingestion path is request-scoped but runs here outside any HTTP
+    # context, so it gets a stand-in request instead of a real one. The
+    # stand-in has to cover everything the path touches: request.app.state
+    # (the embedding function), request.client (the caller's IP - there is
+    # none here), request.state and await request.body().
+    request = BackgroundRequest(app)
 
     user = await Users.get_user_by_id(link.user_id)
     if not user:
@@ -175,7 +201,7 @@ async def _embed_one(app, link) -> None:
         # already in this knowledge collection under another file, so
         # re-adding them can never succeed. Retrying is pointless - the
         # duplicate file is removed instead.
-        if 'duplicate content' in str(detail).lower():
+        if _is_duplicate_content(detail):
             log.warning(
                 'Embedding skipped for file %s in KB %s: %s - removing the duplicate file',
                 link.file_id,
@@ -185,6 +211,21 @@ async def _embed_one(app, link) -> None:
             await Knowledges.set_embedding_status(link.knowledge_id, link.file_id, 'failed', error=str(detail))
             await _remove_failed_file(link)
             return
+
+        # An internal error is a bug on our side, not a statement about the
+        # file. It must never delete the user's file, and it must not burn
+        # the attempt budget either: the link is only marked failed, so the
+        # periodic sweep picks it up again once the bug is fixed.
+        if is_internal_error(e):
+            log.exception(
+                'Embedding failed for file %s in KB %s: %s - internal error, keeping the file',
+                link.file_id,
+                link.knowledge_id,
+                detail,
+            )
+            await Knowledges.set_embedding_status(link.knowledge_id, link.file_id, 'failed', error=str(detail))
+            return
+
         outcome = await Knowledges.record_embedding_failure(
             link.knowledge_id,
             link.file_id,
@@ -202,6 +243,20 @@ async def _embed_one(app, link) -> None:
             )
             return
         if outcome == 'abandoned':
+            # The attempt budget is spent. The file is only removed when its
+            # CONTENT can never be embedded; a provider outage, a timeout, a
+            # misconfiguration or a transient failure keeps the file (the
+            # link is already marked failed).
+            if not _is_permanent_rejection(detail):
+                log.warning(
+                    'Embedding failed for file %s in KB %s after %d attempts: %s - keeping the file '
+                    '(not a permanent embedding rejection)',
+                    link.file_id,
+                    link.knowledge_id,
+                    MAX_EMBED_ATTEMPTS,
+                    detail,
+                )
+                return
             log.warning(
                 'Embedding failed for file %s in KB %s after %d attempts: %s - removing the file',
                 link.file_id,
@@ -215,13 +270,14 @@ async def _embed_one(app, link) -> None:
 
 
 async def _remove_failed_file(link) -> None:
-    """Remove a file that exhausted its embedding attempts.
+    """Remove a file whose content can never be embedded.
 
     Deletes the file's vector chunks (per-file collection + the KB
     collection), the knowledge_file link and the file row, so the file
     disappears from the knowledge base instead of being retried forever.
-    Every step is best-effort: a failure here must not kill the worker
-    loop.
+    Only called for a permanent rejection (duplicate or empty content) -
+    every other failure keeps the file. Every step is best-effort: a
+    failure here must not kill the worker loop.
     """
     file_id = link.file_id
     knowledge_id = link.knowledge_id

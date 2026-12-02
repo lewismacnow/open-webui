@@ -11,15 +11,15 @@
 	}> = [];
 
 	// Exclude the model currently being edited so it can't self-reference,
-	// and drop presets / arena / direct entries so the list matches the
-	// legacy base-model dropdown.
+	// and drop presets / routers (formerly arena) / direct entries so the list
+	// matches the legacy base-model dropdown.
 	export let currentModelId: string | null = null;
 
 	$: availableModels = ($models ?? []).filter(
 		(m: any) =>
 			(!currentModelId || m.id !== currentModelId) &&
 			!m?.preset &&
-			m?.owned_by !== 'arena' &&
+			m?.owned_by !== 'router' &&
 			!(m?.direct ?? false)
 	);
 

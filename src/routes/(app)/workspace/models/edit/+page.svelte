@@ -1,21 +1,23 @@
 <script>
+	import { getPageContext } from '$lib/utils/page';
+	const { goto, url: pageUrl } = getPageContext();
+
 	import { toast } from 'svelte-sonner';
-	import { goto } from '$app/navigation';
 
 	import { onMount, getContext } from 'svelte';
 	const i18n = getContext('i18n');
 
-	import { page } from '$app/stores';
-	import { config, models, settings } from '$lib/stores';
+	import { models, WEBUI_NAME } from '$lib/stores';
 
 	import { getModelById, updateModelById } from '$lib/apis/models';
 
 	import { getModels } from '$lib/apis';
 	import ModelEditor from '$lib/components/workspace/Models/ModelEditor.svelte';
+	import PageTitle from '$lib/components/common/PageTitle.svelte';
 
 	let model = null;
 
-	// A WRAPPER model is a custom model with a base model of its own; the
+	// Fork: a WRAPPER model is a custom model with a base model of its own; the
 	// model registry marks those with `preset: true`. A base model (its id
 	// belongs to a connection model) is NOT a wrapper and must not be given
 	// a base model of its own. Deriving this from the registry stops a base
@@ -23,7 +25,7 @@
 	$: isPresetModel = !!$models?.find((m) => m.id === model?.id)?.preset;
 
 	onMount(async () => {
-		const _id = $page.url.searchParams.get('id');
+		const _id = $pageUrl.searchParams.get('id');
 		if (_id) {
 			model = await getModelById(localStorage.token, _id).catch((e) => {
 				return null;
@@ -48,14 +50,7 @@
 
 		if (res) {
 			try {
-				await models.set(
-					await getModels(
-						localStorage.token,
-						$config?.features?.enable_direct_connections
-							? ($settings?.directConnections ?? null)
-							: null
-					)
-				);
+				await models.set(await getModels(localStorage.token));
 				toast.success($i18n.t('Model updated successfully'));
 				await goto('/workspace/models');
 			} catch (error) {
@@ -66,6 +61,8 @@
 		return false;
 	};
 </script>
+
+<PageTitle title={(model?.name || $i18n.t('Edit Model')) + ' / ' + $WEBUI_NAME} />
 
 {#if model}
 	<ModelEditor

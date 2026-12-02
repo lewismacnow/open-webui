@@ -70,7 +70,7 @@
 <div
 	data-knowledge-row={item.id || file.itemId}
 	class="flex h-7 min-w-0 items-center rounded-xl {active || dragOver
-		? 'bg-gray-100 dark:bg-white/8'
+		? 'bg-base-100 dark:bg-base-0/8'
 		: ''}"
 	style:padding-left={`${8 + depth * 16}px`}
 	role="presentation"
@@ -150,15 +150,15 @@
 				on:blur={rename}
 			/>
 		{:else}<span class="min-w-0 flex-1 truncate"
-				>{name}{#if search && file.directory_path}<span class="ml-1 text-gray-400"
+				>{name}{#if search && file.directory_path}<span class="ml-1 text-base-400"
 						>{file.directory_path}</span
 					>{/if}</span
 			>{/if}
 		{#if !directory && !renaming}<span
-				class="flex shrink-0 items-center gap-1.5 text-[0.6875rem] text-gray-400"
+				class="flex shrink-0 items-center gap-1.5 text-[0.6875rem] text-base-400"
 				>{#if !pending && file.meta?.ignored}
 					<span
-						class="rounded-full bg-gray-500/10 px-1.5 py-0.5 text-gray-500 dark:text-gray-400"
+						class="rounded-full bg-base-500/10 px-1.5 py-0.5 text-base-500 dark:text-base-400"
 						title={$i18n.t('Excluded from knowledge queries')}
 					>
 						{$i18n.t('Ignored')}
@@ -168,7 +168,7 @@
 					<span
 						class={file.embedding_status === 'failed'
 							? 'rounded-full bg-red-500/10 px-1.5 py-0.5 text-red-500'
-							: 'rounded-full bg-gray-500/10 px-1.5 py-0.5 text-gray-500 dark:text-gray-400'}
+							: 'rounded-full bg-base-500/10 px-1.5 py-0.5 text-base-500 dark:text-base-400'}
 						title={file.embedding_error ?? ''}
 					>
 						{file.embedding_status === 'failed'
@@ -192,7 +192,7 @@
 			><button
 				type="button"
 				aria-label={$i18n.t('More')}
-				class="mr-1 flex size-5 shrink-0 items-center justify-center text-gray-400"
+				class="mr-1 flex size-5 shrink-0 items-center justify-center text-base-400"
 				><Icon name="three-dots" size={12} /></button
 			>
 			<div slot="content">
@@ -201,7 +201,7 @@
 							>{expanded ? $i18n.t('Collapse') : $i18n.t('Expand')}</button
 						>{:else}<button type="button" on:click={onDownload}>{$i18n.t('Download')}</button>{/if}
 					{#if writeAccess}
-						{#if directory}<hr class="border-gray-100 dark:border-gray-800" />
+						{#if directory}<hr class="border-base-100 dark:border-base-800" />
 							<button type="button" on:click={() => onAdd('new_directory')}
 								>{$i18n.t('New folder')}</button
 							><button type="button" on:click={() => onAdd('files')}
@@ -212,7 +212,7 @@
 								>{$i18n.t('Add text content')}</button
 							><button type="button" on:click={() => onAdd('web')}>{$i18n.t('Add webpage')}</button
 							>{/if}
-						<hr class="border-gray-100 dark:border-gray-800" />
+						<hr class="border-base-100 dark:border-base-800" />
 						<button type="button" on:click={startRename}>{$i18n.t('Rename')}</button><button
 							type="button"
 							on:click={onDelete}
