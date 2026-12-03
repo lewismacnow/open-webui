@@ -276,19 +276,17 @@ def _file_excerpt(file) -> str:
         from open_webui.storage.provider import Storage
 
         if not file.path:
+            log.warning('metadata_suggest: file %s has no stored path; nothing to read', file.id)
             return ''
         local = Storage.get_file(file.path)
         with open(local, 'rb') as fh:
             raw = fh.read(CONTENT_EXCERPT_CHARS * 4)  # bytes headroom for multi-byte
         text = raw.decode('utf-8', errors='replace')
         return text[:CONTENT_EXCERPT_CHARS]
-    except Exception:
-        return ''
-        with open(local, 'rb') as fh:
-            raw = fh.read(CONTENT_EXCERPT_CHARS * 4)  # bytes headroom for multi-byte
-        text = raw.decode('utf-8', errors='replace')
-        return text[:CONTENT_EXCERPT_CHARS]
-    except Exception:
+    except Exception as e:
+        # A file whose bytes cannot be read must not be reported as "enriched
+        # with nothing" - say so, so the reason is visible in the scan.
+        log.warning('metadata_suggest: could not read the stored bytes of file %s: %s', file.id, e)
         return ''
 
 
@@ -384,21 +382,18 @@ async def _suggest_one(
         if not (content or '').strip():
             content = msg.get('reasoning_content') or ''
         if not (content or '').strip():
-            # Fallback: some wrappers/pipelines put the answer in a
-            # nonstandard field ('text', 'response', 'output', ...).
-            # Take the longest string value found anywhere in the
-            # message object as a best-effort recovery.
-            best = ''
-            stack = [msg]
-            while stack:
-                cur = stack.pop()
-                if isinstance(cur, dict):
-                    stack.extend(cur.values())
-                elif isinstance(cur, list):
-                    stack.extend(cur)
-                elif isinstance(cur, str) and len(cur) > len(best):
-                    best = cur
-            content = best
+            # The model was asked for a JSON object and nothing else. It
+            # answered with tool calls instead, so the message carries no
+            # text at all. The old fallback ("the longest string anywhere in
+            # the message") picked up the tool-call ARGUMENTS and treated
+            # them as the model's answer, which put unrelated text into the
+            # enrichment result. Say what actually happened instead.
+            if msg.get('tool_calls'):
+                raise RuntimeError(
+                    'the model returned tool calls instead of the requested JSON; '
+                    'the scan needs a model that answers with JSON only'
+                )
+            raise RuntimeError('the model returned an empty message')
         return (content or '').strip()
 
     # Some providers intermittently return an empty first response
@@ -676,7 +671,25 @@ async def reembed_file(app, file, knowledge_id: str) -> bool:
 
 async def run_metadata_scan(app, scan: MetadataScanModel) -> None:
     """Background task body. Bounded parallelism, per-file isolation — one
-    failure is logged and counted, never aborts the scan."""
+    failure is logged and counted, never aborts the scan.
+
+    The whole body is guarded: an unexpected error must leave the scan in a
+    finished state. A scan left at "running" is worse than a failed one —
+    the API refuses to start another scan while one is running, so the
+    knowledge base would be stuck until the row was cleared by hand.
+    """
+    try:
+        await _run_metadata_scan(app, scan)
+    except Exception as e:
+        log.exception('metadata_suggest: scan %s failed: %s', scan.id, e)
+        try:
+            await MetadataScans.finish_scan(scan.id, 'failed', [f'{type(e).__name__}: {e}'])
+        except Exception:
+            log.exception('metadata_suggest: could not mark scan %s as failed', scan.id)
+
+
+async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
+    """The scan itself. See :func:`run_metadata_scan` for the error handling."""
     from open_webui.models.users import Users
 
     class _ScanRequestShim:
@@ -703,6 +716,17 @@ async def run_metadata_scan(app, scan: MetadataScanModel) -> None:
         await MetadataScans.finish_scan(scan.id, 'failed', ['Owning admin user not found'])
         return
 
+    # The scan runs outside any request, so nothing has necessarily
+    # populated the model registry yet - and a completion needs the model to
+    # be in it ("Model not found"). Warm it up if it is still empty.
+    try:
+        from open_webui.utils.models import get_all_models
+
+        if not getattr(request.app.state, 'MODELS', None):
+            await get_all_models(request, user=user)
+    except Exception as e:
+        log.warning('metadata_suggest: could not warm up the model registry: %s', e)
+
     # Scope attributes
     if scan.mode == 'attributes':
         attributes = [a for a in (scan.attributes or []) if a in METADATA_ATTRIBUTES] or list(METADATA_ATTRIBUTES)
@@ -720,12 +744,19 @@ async def run_metadata_scan(app, scan: MetadataScanModel) -> None:
     if not scan.include_ignored:
         files = [f for f in files if not (f.meta or {}).get('ignored')]
 
+    # Nothing to do (every file is ignored, or the scope matched nothing).
+    # Checked BEFORE the test-run branch: a test run reports one file, so the
+    # old `total == 0` guard never fired for it and `files[0]` raised an
+    # IndexError - which killed the scan task and left the scan stuck at
+    # "running" for ever. A stuck scan also blocks every later scan (the
+    # API refuses to start one while another is running).
+    if not files:
+        await MetadataScans.finish_scan(scan.id, 'completed', ['No matching files'])
+        return
+
     # Test runs process exactly one file - report 1, not the full KB size.
     total = 1 if scan.test_run else len(files)
     await MetadataScans.update_progress(scan.id, total=total)
-    if total == 0:
-        await MetadataScans.finish_scan(scan.id, 'completed', ['No matching files'])
-        return
 
     if scan.test_run:
         # Test run: exactly one file, propose ONLY (never applied, never
@@ -737,7 +768,28 @@ async def run_metadata_scan(app, scan: MetadataScanModel) -> None:
             {'title': current['title'], 'description': current['description'], **current}
         )
         try:
-            raw = await _suggest_one(request, user, scan.model_id, file, list(METADATA_ATTRIBUTES))
+            # The test run must ask for exactly what the real scan asks for:
+            # the scan's attribute scope and its content-improvement setting.
+            # Without the latter the model was told '"content": null' while the
+            # preview still showed a content before/after comparison - so the
+            # "after" was always empty, and any body the model wrote anyway
+            # was thrown away (after paying for it).
+            started = time.monotonic()
+            raw = await _suggest_one(
+                request,
+                user,
+                scan.model_id,
+                file,
+                attributes,
+                improve_content=scan.improve_content,
+            )
+            log.info(
+                'metadata_suggest: test run on %s took %.1fs (model %r, excerpt %d chars)',
+                file.filename,
+                time.monotonic() - started,
+                scan.model_id,
+                len(_file_excerpt(file)),
+            )
         except Exception as e:
             await MetadataScans.finish_scan(scan.id, 'failed', [f'{file.filename}: {e}'])
             return
@@ -758,12 +810,17 @@ async def run_metadata_scan(app, scan: MetadataScanModel) -> None:
         header_after = build_metadata_header(after)
         # Content before/after (only when the scan asked for content
         # improvement) so the preview shows the rewritten body too.
-        content_before = ((file.data or {}).get('content') or '')[:CONTENT_PREVIEW_CHARS] or None
+        full_before = (file.data or {}).get('content') or ''
+        content_before = full_before[:CONTENT_PREVIEW_CHARS] or None
+        content_before_truncated = bool(full_before) and len(full_before) > CONTENT_PREVIEW_CHARS
         content_after = None
+        content_after_truncated = False
         if scan.improve_content and isinstance(raw, dict):
             candidate = raw.get('content')
             if isinstance(candidate, str) and candidate.strip():
-                content_after = candidate.strip()[:CONTENT_PREVIEW_CHARS]
+                candidate = candidate.strip()
+                content_after = candidate[:CONTENT_PREVIEW_CHARS]
+                content_after_truncated = len(candidate) > CONTENT_PREVIEW_CHARS
         await MetadataScans.set_test_preview(
             scan.id,
             {
@@ -774,7 +831,9 @@ async def run_metadata_scan(app, scan: MetadataScanModel) -> None:
                 'header_before': header_before or '(none - content-only embedding)',
                 'header_after': header_after or '(none)',
                 'content_before': content_before,
+                'content_before_truncated': content_before_truncated,
                 'content_after': content_after,
+                'content_after_truncated': content_after_truncated,
             },
         )
         await MetadataScans.update_progress(scan.id, processed=1)
@@ -852,6 +911,7 @@ async def run_metadata_scan(app, scan: MetadataScanModel) -> None:
 
         async with sem:
             try:
+                started = time.monotonic()
                 raw = await _suggest_one(
                     request,
                     user,
@@ -859,6 +919,13 @@ async def run_metadata_scan(app, scan: MetadataScanModel) -> None:
                     file,
                     attributes,
                     improve_content=scan.improve_content,
+                )
+                log.info(
+                    'metadata_suggest: %s took %.1fs (model %r, excerpt %d chars)',
+                    file.filename,
+                    time.monotonic() - started,
+                    scan.model_id,
+                    len(excerpt),
                 )
             except Exception as e:
                 async with lock:

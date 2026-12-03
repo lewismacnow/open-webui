@@ -852,6 +852,12 @@ ENABLE_RETRIEVAL_UNSCOPED_COLLECTIONS = os.getenv('ENABLE_RETRIEVAL_UNSCOPED_COL
 # Falls back to the upload size limit, because a document cannot legitimately carry more metadata
 # than the file itself is allowed to be. Left unbounded, a small archive that expands enormously
 # during extraction can exhaust memory. RAG_FILE_MAX_SIZE is in MB.
+# METADATA ENRICHMENT | REQUEST | REQUEST_RESPONSE
+# A scan whose worker died (a crash, a container restart) stays at "running"
+# and blocks every later scan on the same knowledge base. A scan with no
+# progress for this long is treated as stale and taken over.
+METADATA_SCAN_STALE_SECONDS = int(os.getenv('METADATA_SCAN_STALE_SECONDS', '900'))
+
 RAG_METADATA_MAX_VALUE_CHARS = (
     int(os.getenv('RAG_METADATA_MAX_VALUE_CHARS'))
     if os.getenv('RAG_METADATA_MAX_VALUE_CHARS')
