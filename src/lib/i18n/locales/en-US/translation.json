@@ -2380,6 +2380,7 @@
 	"No data": "",
 	"No description": "",
 	"Global failover chain": "Global failover chain",
+	"The body was not rewritten: the document is longer than the excerpt the model sees, so writing its answer back would drop the rest of it.": "",
 	"… preview truncated - the document is longer than this preview": "",
 	"… preview truncated - the rewritten body is longer than this preview": "",
 	"No content change was proposed for this run.": "",

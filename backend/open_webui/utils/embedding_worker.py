@@ -312,7 +312,7 @@ async def _remove_failed_file(link) -> None:
     file_id = link.file_id
     knowledge_id = link.knowledge_id
     try:
-        from open_webui.retrieval.vector import ASYNC_VECTOR_DB_CLIENT
+        from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 
         file_collection = f'file-{file_id}'
         try:

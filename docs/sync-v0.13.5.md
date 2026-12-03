@@ -259,19 +259,68 @@ them, which is why it went unnoticed.
 values). `backend/open_webui/test/test_model_migrations.py` now checks that every column the
 fork's models declare is created by one of the fork's migrations — it fails on the pre-fix tree.
 
+### 4.9 The metadata enrichment: content loss, no cancellation, and a dead re-embed
+
+Reported after the sync: the enrichment "takes WAAAAAAAYYYYY too long", and cancelling it did
+not stop the inference — the GPUs kept burning for minutes afterwards.
+
+**A document the model never saw in full was overwritten.** The prompt carries at most
+`CONTENT_EXCERPT_CHARS` (6000) characters, but the model's answer was written over the **whole**
+file. For a 12,800-character document the model saw the first 6,000 characters, so the rewrite
+was written over all 12,800 — two thirds of the document was dropped. The length guard
+(`MIN_CONTENT_RATIO = 0.4`) only caught it because the answer was short enough; a document of
+7,500 characters would have lost a third of itself silently.
+
+A body is now only rewritten when the prompt carried the **whole** document. When it did not,
+the model is told the document continues past the excerpt and asked for metadata only, and the
+preview says the body was left alone. The length guard stays as the second line of defence.
+
+This is also where most of the time went: rewriting a document the model can only partly see
+means generating a large body for nothing.
+
+**Cancelling did not stop the inference.** The cancel endpoint flipped the scan's status, but
+the worker only checked it _between_ files — the model request in flight ran to completion
+(hence the GPUs). The model request now runs as a task that is cancelled when the scan is, so
+the provider request is aborted: the connection is dropped, the provider stops generating, and
+the scan ends within a second of the cancel. The re-embed is skipped when the scan was
+cancelled, so a cancelled scan does not start a full re-parse of the document either.
+
+**The re-embed never ran.** Upstream v0.13.5 moved `ASYNC_VECTOR_DB_CLIENT` to
+`retrieval/vector/async_client.py`; the fork still imported it from `retrieval/vector`, so
+every re-embed failed with an `ImportError` — the enriched metadata never reached the vectors,
+and the fork's embedding worker's file-removal path failed the same way.
+
+The same class of break hit the fork's "grep skill files" tool: upstream replaced
+`MATCH_BUDGET_SECONDS` / `build_span_matcher()` with `build_matcher()` and a task-scoped
+`match_budget()`, and the fork's helper still imported the old names, so the tool failed on
+every call. It is ported to the new API.
+
+A static check now walks every `from open_webui... import NAME` in the backend and reports the
+ones that do not resolve — the merge moved several symbols and a fork import that was not
+updated fails only at runtime, usually inside a `try/except` that swallows it. It is part of
+the test suite.
+
+Verified against a running container with a mock provider:
+
+| check                             | result                                                                                                  |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| short document                    | 1 proposal, content updated, **re-embedded**                                                            |
+| 12,814-character document         | body **preserved** (12,814 characters), metadata improved, re-embedded, "not rewriting the body" logged |
+| cancel while the model is working | scan ends after **1.0 s** with status `cancelled` (the model call takes 25 s)                           |
+
 ### 4.6 `ask_user`
 
 No log was supplied for the reported `ask_user` error, so every path was driven against a
 mock model on the merged build:
 
-| Path | Result |
-|---|---|
-| API Tools, no answers | question staged as `ask_user_pending`; the response is empty by design |
-| API Tools, with `ask_user_answers` | resolved server-side (`{"status":"ok","answers":{"q1":"Blue"}}`) and the answer is fed back to the model |
-| API Tools, `ask_user` together with another tool | `ask_user` refused with "ask_user must be the only tool call" (upstream's rule), the other tool runs |
-| API Tools, malformed arguments (5 options, no id; double-encoded JSON) | accepted by the fork's lenient validation |
-| Saved chat, `ask_user` alone | staged as a pending question; the turn ends with no error |
-| Saved chat, `ask_user` + another tool | as on the API path |
+| Path                                                                   | Result                                                                                                   |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| API Tools, no answers                                                  | question staged as `ask_user_pending`; the response is empty by design                                   |
+| API Tools, with `ask_user_answers`                                     | resolved server-side (`{"status":"ok","answers":{"q1":"Blue"}}`) and the answer is fed back to the model |
+| API Tools, `ask_user` together with another tool                       | `ask_user` refused with "ask_user must be the only tool call" (upstream's rule), the other tool runs     |
+| API Tools, malformed arguments (5 options, no id; double-encoded JSON) | accepted by the fork's lenient validation                                                                |
+| Saved chat, `ask_user` alone                                           | staged as a pending question; the turn ends with no error                                                |
+| Saved chat, `ask_user` + another tool                                  | as on the API path                                                                                       |
 
 No `ask_user` error was reproduced on the merged build, and the server log stayed clean
 throughout. The only error found on these paths was §4.5, which affected every tool on the
@@ -325,18 +374,18 @@ new image.
 
 **Docker: the fork's features on the new build**
 
-| Check | Result |
-|---|---|
-| Stateless request, plain reply | 200, content returned |
-| Stateless API Tools, tool call | tool executes, `x_open_webui.tools_used` reports success, final answer returned |
-| Provider 500 with no Content-Type | readable, structured error |
-| `ask_user`, six paths | §4.6 |
-| Knowledge-base upload through the durable embedding worker | indexed; link `completed`, 0 attempts, no error |
-| `metadata_scan` without the five flag columns | the migration adds them; the scan endpoint returns 200 and the scan runs |
-| Bytes deleted, extracted text kept, chunks removed | re-embedded from the stored text; `completed`, no error |
-| Bytes deleted, no extracted text | one attempt, two WARNING lines naming the path, no traceback; link `failed`, attempts 0, file row kept |
-| Periodic sweep with a missing-file link (15 s sweep, 75 s) | never re-queued; the manual retry re-queues it and it fails once more |
-| Fork endpoints (`/configs/api-tools`, `/configs/base-model-context-windows`, `/configs/rag/vision`, `/chats/config`) | all 200; the fork's compaction and pruning keys are present |
+| Check                                                                                                                | Result                                                                                                 |
+| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Stateless request, plain reply                                                                                       | 200, content returned                                                                                  |
+| Stateless API Tools, tool call                                                                                       | tool executes, `x_open_webui.tools_used` reports success, final answer returned                        |
+| Provider 500 with no Content-Type                                                                                    | readable, structured error                                                                             |
+| `ask_user`, six paths                                                                                                | §4.6                                                                                                   |
+| Knowledge-base upload through the durable embedding worker                                                           | indexed; link `completed`, 0 attempts, no error                                                        |
+| `metadata_scan` without the five flag columns                                                                        | the migration adds them; the scan endpoint returns 200 and the scan runs                               |
+| Bytes deleted, extracted text kept, chunks removed                                                                   | re-embedded from the stored text; `completed`, no error                                                |
+| Bytes deleted, no extracted text                                                                                     | one attempt, two WARNING lines naming the path, no traceback; link `failed`, attempts 0, file row kept |
+| Periodic sweep with a missing-file link (15 s sweep, 75 s)                                                           | never re-queued; the manual retry re-queues it and it fails once more                                  |
+| Fork endpoints (`/configs/api-tools`, `/configs/base-model-context-windows`, `/configs/rag/vision`, `/chats/config`) | all 200; the fork's compaction and pruning keys are present                                            |
 
 ---
 

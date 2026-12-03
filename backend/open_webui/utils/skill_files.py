@@ -6,7 +6,6 @@ import io
 import json
 import re
 import stat
-import time
 import zipfile
 from pathlib import PurePosixPath
 from typing import Literal
@@ -98,16 +97,20 @@ def _skill_match_window(content: str, start: int, end: int) -> tuple[int, int]:
 
 
 def grep_skill_content(files: list[dict], pattern: str, case_insensitive: bool = True, max_results: int = 10) -> str:
-    from open_webui.tools.knowledge_fs import MATCH_BUDGET_SECONDS, MatchBudgetExceeded, build_span_matcher
+    from open_webui.tools.knowledge_fs import match_budget
+
+    # Upstream v0.13.5: the matching budget is scoped to the tool call
+    # (match_budget) and enforced inside the matcher, which raises
+    # MatchBudgetExceeded when it runs out.
+    with match_budget():
+        return _grep_skill_content(files, pattern, case_insensitive, max_results)
+
+
+def _grep_skill_content(files: list[dict], pattern: str, case_insensitive: bool, max_results: int) -> str:
+    from open_webui.tools.knowledge_fs import build_matcher
     from open_webui.utils.json_codec import JSONCodec
 
-    deadline = time.monotonic() + MATCH_BUDGET_SECONDS
-
-    def check_budget():
-        if time.monotonic() >= deadline:
-            raise MatchBudgetExceeded(f'Search exceeded {MATCH_BUDGET_SECONDS:g}s, narrow the pattern')
-
-    matcher, error = build_span_matcher(pattern, case_insensitive, deadline=deadline)
+    matcher, error = build_matcher(pattern, case_insensitive)
     if error:
         raise ValueError(error)
     max_results = min(30, max(1, max_results))
@@ -117,7 +120,6 @@ def grep_skill_content(files: list[dict], pattern: str, case_insensitive: bool =
     accepting = True
     accepting_locations = True
     for file in sorted(files, key=lambda file: (file['path'] != 'SKILL.md', file['path'])):
-        check_budget()
         if file.get('encoding'):
             continue
         content, offset = file['content'], 0
@@ -125,16 +127,13 @@ def grep_skill_content(files: list[dict], pattern: str, case_insensitive: bool =
         heading, next_heading = None, next(headings, None) if accepting or accepting_locations else None
         previous_window = None
         for line in content.splitlines(keepends=True):
-            check_budget()
             for start, end in matcher(line.rstrip('\r\n')):
-                check_budget()
                 result['total_matches'] += 1
                 if not accepting and not accepting_locations:
                     continue
                 start, end = offset + start, offset + end
                 while next_heading is not None and next_heading['offset'] <= start:
                     heading, next_heading = next_heading, next(headings, None)
-                    check_budget()
                 if accepting:
                     left, right = _skill_match_window(content, start, end)
                     merge = (
@@ -192,7 +191,6 @@ def grep_skill_content(files: list[dict], pattern: str, case_insensitive: bool =
                     result['omitted_matches_truncated'] = True
                     result['notice'] = 'More locations omitted; narrow the pattern or specify path.'
             offset += len(line)
-    check_budget()
     serialized = JSONCodec.dumps(result, ensure_ascii=False)
     while len(serialized) > SKILL_GREP_MAX_CHARS:
         result['omitted_matches'].pop()

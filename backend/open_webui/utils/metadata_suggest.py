@@ -265,29 +265,78 @@ def _current_metadata(file) -> dict:
     }
 
 
-def _file_excerpt(file) -> str:
+def _file_excerpt(file) -> tuple[str, bool]:
     """Read the stored file bytes and return a bounded text excerpt.
 
     Goes through the Storage abstraction (Storage.get_file) so S3-backed
     deployments work, not just local UPLOAD_DIR. Blocking IO is acceptable
     here - the scan worker is already bounded by max_parallel=1 default.
+
+    Returns ``(excerpt, complete)`` - ``complete`` is False when the
+    document was longer than the excerpt limit, i.e. when the model saw only
+    the beginning of it. A document the model has not seen in full must not
+    be rewritten from its answer (see ``_suggest_one``).
     """
     try:
         from open_webui.storage.provider import Storage
 
         if not file.path:
             log.warning('metadata_suggest: file %s has no stored path; nothing to read', file.id)
-            return ''
+            return '', True
         local = Storage.get_file(file.path)
         with open(local, 'rb') as fh:
             raw = fh.read(CONTENT_EXCERPT_CHARS * 4)  # bytes headroom for multi-byte
         text = raw.decode('utf-8', errors='replace')
-        return text[:CONTENT_EXCERPT_CHARS]
+        return text[:CONTENT_EXCERPT_CHARS], len(text) <= CONTENT_EXCERPT_CHARS
     except Exception as e:
         # A file whose bytes cannot be read must not be reported as "enriched
         # with nothing" - say so, so the reason is visible in the scan.
         log.warning('metadata_suggest: could not read the stored bytes of file %s: %s', file.id, e)
-        return ''
+        return '', True
+
+
+class ScanCancelled(Exception):
+    """Raised when the scan was cancelled while a document was being processed."""
+
+
+async def _scan_cancelled(scan_id: str) -> bool:
+    """Has the scan been cancelled?
+
+    The cancel endpoint flips the scan's status; the worker polls it while a
+    document is being processed, so an in-flight model request can be aborted
+    instead of running to completion.
+    """
+    try:
+        current = await MetadataScans.get_scan(scan_id)
+    except Exception:
+        return False
+    return bool(current and current.status == 'cancelled')
+
+
+async def _call_model_cancellable(scan, call, *, label: str):
+    """Run a model request and abort it as soon as the scan is cancelled.
+
+    The request runs as a task, so cancelling the scan cancels the HTTP
+    request to the provider: the connection is dropped, the provider stops
+    generating, and the GPU is released. Without this the inference ran to
+    completion after the cancel, which left the machine busy for minutes.
+    """
+    task = asyncio.ensure_future(call)
+    try:
+        while True:
+            done, _pending = await asyncio.wait({task}, timeout=1.0)
+            if done:
+                return task.result()
+            if await _scan_cancelled(scan.id):
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                raise ScanCancelled(f'{label}: the scan was cancelled')
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 def _is_missing(value: Any) -> bool:
@@ -301,19 +350,47 @@ def _is_missing(value: Any) -> bool:
 
 
 async def _suggest_one(
-    request, user, model_id: str, file, attributes: list[str], improve_content: bool = False
+    request,
+    user,
+    model_id: str,
+    file,
+    attributes: list[str],
+    improve_content: bool = False,
+    excerpt_complete: bool = True,
 ) -> Optional[dict]:
-    """One model call for one file. Returns the raw proposal dict or None."""
-    excerpt = _file_excerpt(file)
+    """One model call for one file. Returns the raw proposal dict or None.
+
+    ``excerpt_complete`` says whether the prompt carried the WHOLE document.
+    When it did not, the body is not rewritten: the answer would be based on
+    the beginning of the file only, and writing it back would drop
+    everything the model never saw. The metadata is still improved.
+    """
+    excerpt, _complete = _file_excerpt(file)
     if not excerpt.strip():
         return None
 
     current = _current_metadata(file)
     scoped = {a: current.get(a) for a in attributes}
-    content_hint = '"content": the improved body (markdown) or null, ' if improve_content else '"content": null, '
+    rewrite_content = bool(improve_content and excerpt_complete)
+    if improve_content and not excerpt_complete:
+        log.info(
+            'metadata_suggest: not rewriting the body of %s - it is longer than the %d character '
+            'excerpt, so the model would only see its beginning',
+            getattr(file, 'filename', file.id),
+            CONTENT_EXCERPT_CHARS,
+        )
+    content_hint = '"content": the improved body (markdown) or null, ' if rewrite_content else '"content": null, '
+    excerpt_note = (
+        ''
+        if excerpt_complete
+        else (
+            '\n\nNOTE: the document continues past this excerpt. Improve only the metadata; '
+            'do not rewrite the body, because you have not seen the whole document.'
+        )
+    )
     user_prompt = (
         f'Current metadata:\n{json.dumps(scoped, ensure_ascii=False)}\n\n'
-        f'Document excerpt:\n"""\n{excerpt}\n"""\n\n'
+        f'Document excerpt:\n"""\n{excerpt}\n"""{excerpt_note}\n\n'
         f'Return the improved JSON now (include {content_hint}the other keys only when you can improve them).'
     )
     payload = {
@@ -504,7 +581,7 @@ async def set_file_ignored(file, reason: str = 'manual', knowledge_id: str | Non
 
         # Drop the vectors so the file stops being returned by queries.
         try:
-            from open_webui.retrieval.vector import ASYNC_VECTOR_DB_CLIENT
+            from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 
             for kb in await Knowledges.get_knowledges_by_file_id(file.id):
                 await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=kb.id, filter={'file_id': file.id})
@@ -632,7 +709,7 @@ async def reembed_file(app, file, knowledge_id: str) -> bool:
     the file's chunks inside the KB collection, then re-runs process_file —
     the same force-reembed path the /knowledge/reindex loop uses."""
     from open_webui.internal.db import get_async_db
-    from open_webui.retrieval.vector import ASYNC_VECTOR_DB_CLIENT
+    from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
     from open_webui.routers.retrieval import ProcessFileForm, process_file
 
     class _R:
@@ -775,20 +852,26 @@ async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
             # "after" was always empty, and any body the model wrote anyway
             # was thrown away (after paying for it).
             started = time.monotonic()
-            raw = await _suggest_one(
-                request,
-                user,
-                scan.model_id,
-                file,
-                attributes,
-                improve_content=scan.improve_content,
+            excerpt_text, excerpt_complete = _file_excerpt(file)
+            raw = await _call_model_cancellable(
+                scan,
+                _suggest_one(
+                    request,
+                    user,
+                    scan.model_id,
+                    file,
+                    attributes,
+                    improve_content=scan.improve_content,
+                    excerpt_complete=excerpt_complete,
+                ),
+                label=f'test run on {file.filename}',
             )
             log.info(
                 'metadata_suggest: test run on %s took %.1fs (model %r, excerpt %d chars)',
                 file.filename,
                 time.monotonic() - started,
                 scan.model_id,
-                len(_file_excerpt(file)),
+                len(excerpt_text),
             )
         except Exception as e:
             await MetadataScans.finish_scan(scan.id, 'failed', [f'{file.filename}: {e}'])
@@ -815,6 +898,9 @@ async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
         content_before_truncated = bool(full_before) and len(full_before) > CONTENT_PREVIEW_CHARS
         content_after = None
         content_after_truncated = False
+        # The body was left alone because the prompt only carried the beginning
+        # of the document; say so, rather than showing an empty "after".
+        content_skipped = bool(scan.improve_content and not excerpt_complete)
         if scan.improve_content and isinstance(raw, dict):
             candidate = raw.get('content')
             if isinstance(candidate, str) and candidate.strip():
@@ -834,6 +920,7 @@ async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
                 'content_before_truncated': content_before_truncated,
                 'content_after': content_after,
                 'content_after_truncated': content_after_truncated,
+                'content_skipped': content_skipped,
             },
         )
         await MetadataScans.update_progress(scan.id, processed=1)
@@ -898,7 +985,7 @@ async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
             return
 
         # ── 3. low-value detection (no model call) ───────────────────
-        excerpt = _file_excerpt(file)
+        excerpt, excerpt_complete = _file_excerpt(file)
         if scan.ignore_low_value:
             low, reason = detect_low_value(excerpt)
             if low:
@@ -912,13 +999,18 @@ async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
         async with sem:
             try:
                 started = time.monotonic()
-                raw = await _suggest_one(
-                    request,
-                    user,
-                    scan.model_id,
-                    file,
-                    attributes,
-                    improve_content=scan.improve_content,
+                raw = await _call_model_cancellable(
+                    scan,
+                    _suggest_one(
+                        request,
+                        user,
+                        scan.model_id,
+                        file,
+                        attributes,
+                        improve_content=scan.improve_content,
+                        excerpt_complete=excerpt_complete,
+                    ),
+                    label=f'enrichment of {file.filename}',
                 )
                 log.info(
                     'metadata_suggest: %s took %.1fs (model %r, excerpt %d chars)',
@@ -927,6 +1019,9 @@ async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
                     scan.model_id,
                     len(excerpt),
                 )
+            except ScanCancelled:
+                # The scan was cancelled: stop without counting an error.
+                return
             except Exception as e:
                 async with lock:
                     errors.append(f'{file.filename}: model call failed: {e}')
@@ -1002,6 +1097,11 @@ async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
                 if proposed_content:
                     proposal['proposed_content'] = proposed_content
                 try:
+                    if await _scan_cancelled(scan.id):
+                        # The scan was cancelled while the model was working:
+                        # do not start the re-embed (a full re-parse and
+                        # re-embed of the document) for a result nobody wants.
+                        raise ScanCancelled(f'enrichment of {file.filename}: the scan was cancelled')
                     applied = await apply_enrichment(
                         app,
                         file,
@@ -1011,6 +1111,9 @@ async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
                         improve_content=scan.improve_content,
                     )
                     payload_status = 'applied'
+                except ScanCancelled:
+                    # The scan was cancelled: stop this file quietly.
+                    return
                 except Exception as e:
                     log.warning('Enrichment failed for %s: %s', file.filename, e)
                     errors.append(f'{file.filename}: enrichment failed: {e}')
@@ -1069,7 +1172,17 @@ async def _run_metadata_scan(app, scan: MetadataScanModel) -> None:
                     ignored=ignored_total,
                 )
 
-    await asyncio.gather(*(handle_file(f) for f in files))
+    tasks = [asyncio.ensure_future(handle_file(f)) for f in files]
+    try:
+        await asyncio.gather(*tasks)
+    except ScanCancelled:
+        # One file saw the cancellation and stopped; the others are stopped
+        # with it (each one polls the scan status).
+        log.info('metadata_suggest: scan %s was cancelled', scan.id)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
     final = await MetadataScans.get_scan(scan.id)
     final_status = 'cancelled' if (final and final.status == 'cancelled') else 'completed'
     await MetadataScans.finish_scan(scan.id, final_status, errors or None)

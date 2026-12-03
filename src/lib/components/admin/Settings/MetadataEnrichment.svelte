@@ -742,6 +742,12 @@
 										)}
 									</div>
 								{/if}
+							{:else if latestScan.test_preview.content_skipped}
+								<div class="text-gray-400">
+									{$i18n.t(
+										'The body was not rewritten: the document is longer than the excerpt the model sees, so writing its answer back would drop the rest of it.'
+									)}
+								</div>
 							{:else}
 								<div class="text-gray-400">
 									{$i18n.t('No content change was proposed for this run.')}
