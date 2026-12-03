@@ -8,10 +8,12 @@ never writes to files directly.
 
 import asyncio
 import logging
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 
+from open_webui.env import METADATA_SCAN_STALE_SECONDS
 from open_webui.models.knowledge import Knowledges
 from open_webui.models.metadata_proposal import (
     MetadataProposalModel,
@@ -43,6 +45,26 @@ async def start_scan(request: Request, form_data: MetadataScanForm, user=Depends
 
     # One running scan per KB — prevents accidental double-runs.
     running = await MetadataScans.get_running_scan(form_data.knowledge_id)
+    if running:
+        # A scan whose worker died (a crash, a container restart) stays at
+        # "running" for ever, and this endpoint refuses to start another scan
+        # while one is running - so the knowledge base would be blocked until
+        # the row was cleared by hand. Take over a scan that has not made
+        # progress for a long time.
+        last_seen = running.updated_at or running.started_at
+        if int(time.time()) - int(last_seen or 0) > METADATA_SCAN_STALE_SECONDS:
+            await MetadataScans.finish_scan(
+                running.id,
+                'failed',
+                [f'The scan was interrupted (no progress since {last_seen}) and has been cleared.'],
+            )
+            log.warning(
+                'metadata_suggest: cleared the stale scan %s of knowledge %s (no progress since %s)',
+                running.id,
+                form_data.knowledge_id,
+                last_seen,
+            )
+            running = None
     if running:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

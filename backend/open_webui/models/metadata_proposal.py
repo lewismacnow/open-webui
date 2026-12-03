@@ -64,6 +64,10 @@ class MetadataScan(Base):
     errors = Column(JSON, nullable=True)  # list[str]
     started_at = Column(BigInteger, nullable=False)
     finished_at = Column(BigInteger, nullable=True)
+    # Bumped on every progress update. A scan whose updated_at is far in the
+    # past is stale - its worker died (a crash, a restart) - and must not
+    # block the knowledge base from being scanned again.
+    updated_at = Column(BigInteger, nullable=True)
 
     __table_args__ = (
         Index('ix_metadata_scan_knowledge_id', 'knowledge_id'),
@@ -149,6 +153,7 @@ class MetadataScanModel(BaseModel):
     errors: Optional[list[str]] = None
     started_at: int
     finished_at: Optional[int] = None
+    updated_at: Optional[int] = None
 
 
 class MetadataProposalModel(BaseModel):
@@ -231,6 +236,7 @@ class MetadataScansTable:
                     redactions=0,
                     status='running',
                     started_at=now,
+                    updated_at=now,
                 )
             )
             await db.commit()
@@ -297,6 +303,7 @@ class MetadataScansTable:
             values['titles_updated'] = int(titles_updated)
         if ignored is not None:
             values['ignored'] = int(ignored)
+        values['updated_at'] = int(time.time())
         if not values:
             return
         async with get_async_db_context() as db:
@@ -307,7 +314,11 @@ class MetadataScansTable:
         from sqlalchemy import update
 
         async with get_async_db_context() as db:
-            await db.execute(update(MetadataScan).where(MetadataScan.id == id).values(test_preview=preview))
+            await db.execute(
+                update(MetadataScan)
+                .where(MetadataScan.id == id)
+                .values(test_preview=preview, updated_at=int(time.time()))
+            )
             await db.commit()
 
     async def finish_scan(self, id: str, status: str, errors: Optional[list[str]] = None) -> None:
