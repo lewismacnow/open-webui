@@ -238,6 +238,27 @@ The code now deals with it instead of hammering it:
 The first time this ran on the test database it was confirmed that the bytes were still on
 disk; the "missing" reading was the test script looking at a container path from the host.
 
+### 4.8 The metadata enrichment scan could not run at all
+
+Reported from production after the merge:
+
+```
+ERROR | POST /api/v1/metadata-suggestions/scan 500
+psycopg.errors.UndefinedColumn: column metadata_scan.improve_content does not exist
+```
+
+The fork's enrichment feature added five flags to the `metadata_scan` model
+(`improve_content`, `update_titles`, `ignore_low_value`, `force`, `include_ignored`) but never
+added a migration for them. Every other column of that table has one; these five did not. On a
+database created by migrations the columns did not exist, and the first query that selected the
+table — `MetadataScans.get_running_scan()` — failed, so the scan endpoint returned 500 for
+every request. A database created from the model rather than by migrations happened to have
+them, which is why it went unnoticed.
+
+`kb08metadatascanflags` adds them (guarded, with a server default so existing rows get sane
+values). `backend/open_webui/test/test_model_migrations.py` now checks that every column the
+fork's models declare is created by one of the fork's migrations — it fails on the pre-fix tree.
+
 ### 4.6 `ask_user`
 
 No log was supplied for the reported `ask_user` error, so every path was driven against a
@@ -311,6 +332,7 @@ new image.
 | Provider 500 with no Content-Type | readable, structured error |
 | `ask_user`, six paths | §4.6 |
 | Knowledge-base upload through the durable embedding worker | indexed; link `completed`, 0 attempts, no error |
+| `metadata_scan` without the five flag columns | the migration adds them; the scan endpoint returns 200 and the scan runs |
 | Bytes deleted, extracted text kept, chunks removed | re-embedded from the stored text; `completed`, no error |
 | Bytes deleted, no extracted text | one attempt, two WARNING lines naming the path, no traceback; link `failed`, attempts 0, file row kept |
 | Periodic sweep with a missing-file link (15 s sweep, 75 s) | never re-queued; the manual retry re-queues it and it fails once more |
