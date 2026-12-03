@@ -28,7 +28,7 @@
 	// as FailoverProviders.svelte). No wrapper exclusion — the chain is
 	// global and never keyed by a wrapper model.
 	$: providerModels = ($models ?? []).filter(
-		(m: any) => !m?.preset && m?.owned_by !== 'arena' && !(m?.direct ?? false)
+		(m: any) => !m?.preset && m?.owned_by !== 'router' && !(m?.direct ?? false)
 	);
 
 	// Chain model ids that no longer appear in $models — e.g. their

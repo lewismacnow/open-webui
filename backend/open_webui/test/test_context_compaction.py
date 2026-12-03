@@ -36,7 +36,7 @@ from open_webui.utils.context_compaction import (
     _estimate_context_tokens,
     _estimate_messages_tokens,
     _estimate_tokens,
-    _exceeds_token_threshold,
+    _estimate_request_tokens,
 )
 
 
@@ -141,13 +141,19 @@ def test_threshold_check_uses_the_real_token_count():
     # A threshold below the real count must trip it; a threshold far above
     # must not. The heuristic would have under-counted `real` by ~4x and
     # failed to trip the first case.
-    assert _exceeds_token_threshold([message], '', None, real - 1) is True
-    assert _exceeds_token_threshold([message], '', None, real + 10_000) is False
-    assert _exceeds_token_threshold([message], '', None, 0) is False
+    request_tokens = _estimate_request_tokens([message], '', None)
+    assert request_tokens > real - 1
+    assert request_tokens <= real + 10_000
+    # Retention is a COUNT: with 30 user turns and the default 12 kept, the
+    # retained window starts at the 19th message (index 18), on a user turn.
+    from open_webui.utils.context_compaction import _find_compaction_boundary
+
+    history = [{'role': 'user', 'content': f'm{i}'} for i in range(30)]
+    assert _find_compaction_boundary(history, 12) == 18
 
 
 def test_estimate_context_tokens_reports_its_source():
     messages = [{'role': 'user', 'content': 'hello'}]
     tokens, source = _estimate_context_tokens(messages, '', None)
     assert tokens > 0
-    assert source in ('estimated', 'usage', 'summary')
+    assert source in ('estimated', 'usage')

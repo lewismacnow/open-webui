@@ -38,11 +38,14 @@ from open_webui.models.access_grants import AccessGrants
 from open_webui.models.config import Config
 from open_webui.models.groups import Groups
 from open_webui.models.models import Models
+from open_webui.utils.tether import RelayClient, get_tether_connections
 from open_webui.models.users import UserModel
 from open_webui.utils.access_control import check_model_access, has_connection_access, has_permission
 from open_webui.utils.anthropic import ANTHROPIC_VERSION, get_anthropic_models, is_anthropic_url
+from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
-from open_webui.utils.headers import get_headers_and_cookies, include_user_info_headers
+from open_webui.utils.aws import sign_aws_request
+from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, stream_chunks_handler
 
@@ -105,7 +108,9 @@ async def send_get_request(
     config=None,
 ):
     try:
-        async with aiohttp.ClientSession(timeout=_MODEL_LIST_TIMEOUT, trust_env=True) as session:
+        async with aiohttp.ClientSession(
+            timeout=_MODEL_LIST_TIMEOUT, trust_env=True, middlewares=(sign_aws_request,)
+        ) as session:
             if request and config:
                 headers, cookies = await get_headers_and_cookies(request, url, key, config, user=user)
             else:
@@ -269,8 +274,55 @@ async def get_openai_connection(idx: int) -> tuple[str, str, dict]:
     return url, key, api_config
 
 
+@cached(ttl=MODELS_CACHE_TTL, key_builder=lambda _func, user: f'openai_tether_models_{user.id}')
+async def get_tether_models(user) -> dict[str, dict]:
+    """Models of the OpenAI-compatible connections the user added in Tether, listed through it."""
+
+    async def fetch(presence, item) -> list[dict]:
+        base_url = f'tether://{presence["connection_id"]}'
+        async with RelayClient(user.id, item['service'], timeout=10) as client:
+            async with client.get(f'{base_url}/models') as response:
+                if response.status >= 400:
+                    raise RuntimeError(f'HTTP {response.status}')
+                ids = [model['id'] for model in (await response.json()).get('data', []) if model.get('id')]
+        return [
+            {
+                'id': model_id,
+                'name': model_id,
+                'object': 'model',
+                'created': int(time.time()),
+                'owned_by': 'openai',
+                'connection_type': 'local',
+                'tags': [{'name': f'{presence["name"]} · {item["name"]}'}],
+                'owner_id': user.id,
+                'base_url': base_url,
+                'service': item['service'],
+            }
+            for model_id in ids
+        ]
+
+    sources = await get_tether_connections(user.id, 'openai')
+    results = await asyncio.gather(*(fetch(*source) for source in sources), return_exceptions=True)
+    models = {}
+    for (presence, item), result in zip(sources, results):
+        if isinstance(result, BaseException):
+            log.info('Could not list models from %s on %s: %s', item['name'], presence['name'], result)
+            continue
+        for model in result:
+            models.setdefault(model['id'], model)
+    return models
+
+
+async def get_tether_model(request: Request, user, model_id) -> dict | None:
+    """The user's own model with this id, unless a shared model already has it."""
+    if not user or not isinstance(model_id, str) or request.app.state.MODELS.get(model_id) is not None:
+        return None
+    return (await get_tether_models(user)).get(model_id)
+
+
 async def clear_models_cache(request: Request):
     await get_all_models.cache.clear()
+    await get_tether_models.cache.clear()
     redis = getattr(request.app.state, 'redis', None)
     if redis is not None:
         await redis.delete(BASE_MODELS_CACHE_KEY)
@@ -820,6 +872,7 @@ async def get_models(request: Request, url_idx: int | None = None, user=Depends(
         async with aiohttp.ClientSession(
             trust_env=True,
             timeout=_MODEL_LIST_TIMEOUT,
+            middlewares=(sign_aws_request,),
         ) as session:
             try:
                 headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
@@ -1027,6 +1080,7 @@ async def verify_connection(
     async with aiohttp.ClientSession(
         trust_env=True,
         timeout=_MODEL_LIST_TIMEOUT,
+        middlewares=(sign_aws_request,),
     ) as session:
         try:
             headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
@@ -1229,11 +1283,10 @@ def convert_to_responses_payload(payload: dict) -> dict:
     Convert Chat Completions payload to Responses API format.
 
     Chat Completions: { messages: [{role, content}], ... }
-    Responses API: { input: [{type: "message", role, content: [...]}], instructions: "system" }
+    Responses API: { input: [{type: "message", role, content: [...]}] }
     """
     messages = payload.pop('messages', [])
 
-    system_content = ''
     input_items = []
 
     for msg in messages:
@@ -1246,12 +1299,13 @@ def convert_to_responses_payload(payload: dict) -> dict:
             input_items.extend(_normalize_stored_item(item) for item in merge_tool_call_batches(stored_output))
             continue
 
+        # Newer OpenAI models never prompt-cache top-level instructions.
         if role == 'system':
-            if isinstance(content, str):
-                system_content = content
-            elif isinstance(content, list):
-                system_content = '\n'.join(p.get('text', '') for p in content if p.get('type') == 'text')
-            continue
+            role = 'developer'
+
+        # Reasoning items go back in front of the message or tool calls they led to.
+        if role == 'assistant':
+            input_items.extend(_normalize_stored_item(item) for item in msg.get('reasoning_items') or [])
 
         # Handle assistant messages with tool_calls (from convert_output_to_messages)
         if role == 'assistant' and msg.get('tool_calls'):
@@ -1333,9 +1387,6 @@ def convert_to_responses_payload(payload: dict) -> dict:
     previous_response_id = responses_payload.pop('previous_response_id', None)
     if previous_response_id:
         responses_payload['previous_response_id'] = previous_response_id
-
-    if system_content:
-        responses_payload['instructions'] = system_content
 
     if 'max_tokens' in responses_payload:
         responses_payload['max_output_tokens'] = responses_payload.pop('max_tokens')
@@ -1483,10 +1534,10 @@ async def generate_chat_completion(
     metadata = payload.pop('metadata', None)
 
     model_id = form_data.get('model')
-    # keep the model the client asked for when reached from /api/chat/completions
-    if not hasattr(request.state, 'model_id'):
-        request.state.model_id = model_id
+    set_audit_model(model_id)
     model_info = await Models.get_model_by_id(model_id)
+    # The user's own connection, reached through their Tether. Only they can resolve it.
+    tether_model = None if model_info else await get_tether_model(request, user, model_id)
 
     # Check model info and override the payload
     if model_info:
@@ -1507,7 +1558,7 @@ async def generate_chat_completion(
                 payload = await apply_system_prompt_to_body(system, payload, metadata, user)
 
         await check_model_access(user, model_info, bypass_filter)
-    else:
+    elif tether_model is None:
         await check_model_access(user, None, bypass_filter)
 
     # Failover: the frontend sets this header when a previous attempt failed
@@ -1515,22 +1566,28 @@ async def generate_chat_completion(
     skip_header = request.headers.get('X-Skip-Provider-URLs', '')
     skip_urls = [u.strip() for u in skip_header.split(',') if u.strip()]
 
-    # Populate OPENAI_MODELS cache once so the legacy resolver path works.
-    if not request.app.state.OPENAI_MODELS:
-        await get_all_models(request, user=user)
+    # Upstream v0.13.5: the user's own model, reached through their Tether.
+    # It has no provider URL of ours - the relay adds the key and talks to the
+    # device directly - so it bypasses the failover resolver and the capacity
+    # queue and is dispatched as a single candidate.
+    relay = None
+    if tether_model is not None:
+        candidates = [
+            ProviderCandidate(
+                url=tether_model['base_url'],
+                url_idx=-1,
+                key='',
+                model_name=model_id,
+                api_config={},
+            )
+        ]
+        relay = RelayClient(user.id, tether_model['service'])
+    else:
+        # Populate OPENAI_MODELS cache once so the legacy resolver path works.
+        if not request.app.state.OPENAI_MODELS:
+            await get_all_models(request, user=user)
 
-    health_cache = getattr(request.app.state, 'PROVIDER_HEALTH', None)
-    candidates = await resolve_failover_candidates(
-        request=request,
-        model_info=model_info,
-        payload=payload,
-        skip_urls=skip_urls,
-        health_cache=health_cache,
-    )
-
-    # If the legacy resolver found nothing (model not in cache), refresh and retry.
-    if not candidates:
-        await get_all_models(request, user=user)
+        health_cache = getattr(request.app.state, 'PROVIDER_HEALTH', None)
         candidates = await resolve_failover_candidates(
             request=request,
             model_info=model_info,
@@ -1539,42 +1596,53 @@ async def generate_chat_completion(
             health_cache=health_cache,
         )
 
-    if not candidates:
-        raise HTTPException(
-            status_code=404,
-            detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
-        )
+        # If the legacy resolver found nothing (model not in cache), refresh and retry.
+        if not candidates:
+            await get_all_models(request, user=user)
+            candidates = await resolve_failover_candidates(
+                request=request,
+                model_info=model_info,
+                payload=payload,
+                skip_urls=skip_urls,
+                health_cache=health_cache,
+            )
 
-    # Fork: failover capacity queue. When every candidate is limited
-    # (max_concurrent set) and already at that limit, the request joins a
-    # short waiter queue — depth shared across all uvicorn workers via
-    # Redis (in-process fallback when Redis is unavailable) — and claims a
-    # slot via the provider_inflight semaphore instead of firing into a
-    # saturated provider. On queue success the claimed candidate comes
-    # back pre_claimed so _try_provider_candidate doesn't double-increment.
-    # Background tasks are exempt: title/tags/emoji/follow-up/query/
-    # autocomplete/MoA/tool function-calling all funnel through here with
-    # metadata.task set, and a single tool-using chat can serially occupy
-    # several of those task slots — queueing them would let a request
-    # deadlock against the very capacity it is holding.
-    if not (metadata and metadata.get('task')):
-        _failover_queue_cfg = await Config.get_many(
-            'chat.failover_queue.max_queue_length',
-            'chat.failover_queue.poll_interval_seconds',
-            'chat.failover_queue.full_message',
-        )
-        candidates = await acquire_capacity_or_queue(
-            request,
-            candidates,
-            model_info=model_info,
-            payload=payload,
-            skip_urls=skip_urls,
-            health_cache=health_cache,
-            max_queue_length=_failover_queue_cfg.get('chat.failover_queue.max_queue_length', 10),
-            poll_interval_seconds=_failover_queue_cfg.get('chat.failover_queue.poll_interval_seconds', 2.0),
-            full_message=_failover_queue_cfg.get('chat.failover_queue.full_message')
-            or 'LLM Load is at maximum capacity right now, retry in 30 seconds',
-        )
+        if not candidates:
+            raise HTTPException(
+                status_code=404,
+                detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
+            )
+
+        # Fork: failover capacity queue. When every candidate is limited
+        # (max_concurrent set) and already at that limit, the request joins a
+        # short waiter queue — depth shared across all uvicorn workers via
+        # Redis (in-process fallback when Redis is unavailable) — and claims a
+        # slot via the provider_inflight semaphore instead of firing into a
+        # saturated provider. On queue success the claimed candidate comes
+        # back pre_claimed so _try_provider_candidate doesn't double-increment.
+        # Background tasks are exempt: title/tags/emoji/follow-up/query/
+        # autocomplete/MoA/tool function-calling all funnel through here with
+        # metadata.task set, and a single tool-using chat can serially occupy
+        # several of those task slots — queueing them would let a request
+        # deadlock against the very capacity it is holding.
+        if not (metadata and metadata.get('task')):
+            _failover_queue_cfg = await Config.get_many(
+                'chat.failover_queue.max_queue_length',
+                'chat.failover_queue.poll_interval_seconds',
+                'chat.failover_queue.full_message',
+            )
+            candidates = await acquire_capacity_or_queue(
+                request,
+                candidates,
+                model_info=model_info,
+                payload=payload,
+                skip_urls=skip_urls,
+                health_cache=health_cache,
+                max_queue_length=_failover_queue_cfg.get('chat.failover_queue.max_queue_length', 10),
+                poll_interval_seconds=_failover_queue_cfg.get('chat.failover_queue.poll_interval_seconds', 2.0),
+                full_message=_failover_queue_cfg.get('chat.failover_queue.full_message')
+                or 'LLM Load is at maximum capacity right now, retry in 30 seconds',
+            )
 
     last_error: Optional[RetryableProviderError] = None
     for i, candidate in enumerate(candidates):
@@ -1586,6 +1654,7 @@ async def generate_chat_completion(
                 payload=payload,
                 metadata=metadata,
                 user=user,
+                relay=relay,
             )
             # Record API token usage + tick the cap counters. Non-streaming
             # paths complete both here; streaming paths defer to when the
@@ -1680,14 +1749,15 @@ async def _decode_provider_body(response) -> Union[dict, list, str, None]:
     except ValueError:
         log.debug(
             'Provider %s returned a body that is not JSON (Content-Type %r); keeping it as text',
-            response.url,
+            # Upstream v0.13.5's Tether relay response has no ``url`` attribute.
+            getattr(response, 'url', ''),
             content_type,
         )
         return body
     if 'json' not in content_type.lower():
         log.debug(
             'Provider %s returned a JSON body with an unexpected Content-Type %r; parsed it anyway',
-            response.url,
+            getattr(response, 'url', ''),
             content_type,
         )
     return decoded
@@ -1720,6 +1790,7 @@ async def _try_provider_candidate(
     payload: dict,
     metadata: Optional[dict],
     user,
+    relay: Optional[RelayClient] = None,
 ):
     """Run the chat-completion request against a single provider candidate.
 
@@ -1731,6 +1802,11 @@ async def _try_provider_candidate(
     (Azure-v1/legacy, Responses API, reasoning models, logit_bias, pipeline
     user-info, SSE vs JSON response shapes) but parameterised by ``candidate``
     so each retry can target a different URL/model.
+
+    ``relay`` is upstream v0.13.5's Tether transport: when set, the request
+    goes through the relay client instead of the shared session pool and the
+    relay is closed together with the response. The relay response has no
+    aiohttp read window, so the failover buffer window does not apply to it.
     """
     attempt_payload = {**payload}
     attempt_payload['model'] = candidate.model_name
@@ -1751,13 +1827,18 @@ async def _try_provider_candidate(
     # provider_inflight to claim it), so incrementing here would
     # double-count one request. Skip the increment but KEEP the release —
     # the queue's claim pairs with this request's completion.
-    if not getattr(candidate, 'pre_claimed', False):
+    #
+    # A Tether candidate is skipped entirely: the device connection is the
+    # user's own, not a provider of ours, so there is no provider URL whose
+    # capacity we would be accounting against.
+    counts_against_capacity = relay is None
+    if counts_against_capacity and not getattr(candidate, 'pre_claimed', False):
         await provider_inflight.increment(request.app.state, url)
     inflight_released = False
 
     async def _release_inflight_once() -> None:
         nonlocal inflight_released
-        if not inflight_released:
+        if not inflight_released and counts_against_capacity:
             inflight_released = True
             await provider_inflight.decrement(request.app.state, url)
 
@@ -1851,6 +1932,8 @@ async def _try_provider_candidate(
     # Chat Completions can't handle image parts in tool messages; collapse to text.
     if not is_responses and 'messages' in attempt_payload:
         for message in attempt_payload['messages']:
+            # Responses reasoning items mean nothing to a Chat Completions provider.
+            message.pop('reasoning_items', None)
             if message.get('role') == 'tool' and isinstance(message.get('content'), list):
                 parts = message['content']
                 text = ''.join(part.get('text', '') for part in parts if part.get('type') in ('input_text', 'text'))
@@ -1871,7 +1954,10 @@ async def _try_provider_candidate(
     r = None
     streaming = False
     try:
-        session = await get_session()
+        # Upstream v0.13.5: a Tether candidate talks through the relay client,
+        # which owns the device connection; every other candidate uses the
+        # shared session pool, which is never closed per request.
+        session = relay or await get_session()
         r = await session.request(
             method='POST',
             url=request_url,
@@ -1935,6 +2021,17 @@ async def _try_provider_candidate(
                     upstream_error=error_json,
                 )
                 return JSONResponse(status_code=r.status, content=error_json, headers=retry_headers)
+
+            # Upstream v0.13.5: a Tether relay streams straight through. The
+            # relay response has no aiohttp read window to pre-read, so the
+            # failover buffer window below does not apply to it.
+            if relay is not None:
+                streaming = True
+                return StreamingResponse(
+                    stream_wrapper(r, relay),
+                    status_code=r.status,
+                    headers=_clean_proxy_headers(r.headers),
+                )
 
             # Phase 2: buffer window. Pre-read up to 2KB / 500ms so a provider
             # that 200s-then-dies becomes a retryable failure.
@@ -2061,7 +2158,9 @@ async def _try_provider_candidate(
         # once-guard makes a double release harmless if both somehow fire.
         if not streaming:
             await _release_inflight_once()
-            await cleanup_response(r)
+            # Upstream v0.13.5: the Tether relay is closed with the response.
+            # The shared pool session never is.
+            await cleanup_response(r, relay)
 
 
 def _record_api_token_usage(
@@ -2554,7 +2653,7 @@ async def responses(
 
     idx = 0
     model_id = form_data.model
-    request.state.model_id = model_id
+    set_audit_model(model_id)
 
     # Enforce per-model access control
     await check_model_access(user, await Models.get_model_by_id(model_id), BYPASS_MODEL_ACCESS_CONTROL)
@@ -2715,7 +2814,7 @@ async def proxy(path: str, request: Request, user=Depends(get_verified_user)):
 
     idx = 0
     model_id = payload.get('model') if isinstance(payload, dict) else None
-    request.state.model_id = model_id
+    set_audit_model(model_id)
     if model_id:
         models = request.app.state.OPENAI_MODELS
         if not models or model_id not in models:

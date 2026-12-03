@@ -12,6 +12,7 @@ import uuid
 from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Optional, Sequence, Union
 
 import aiohttp
@@ -20,10 +21,140 @@ from fastapi import HTTPException
 from open_webui.env import CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.tool_calling import prepare_tool_call
+from starlette.datastructures import Headers, QueryParams, URL
 
 log = logging.getLogger(__name__)
 SURROGATE_RE = re.compile('[\ud800-\udfff]')
 MAX_DIFF_LINES = 5000
+
+
+# --- Requests outside an HTTP context ---------------------------------------
+#
+# Background workers (the durable embedding worker, the metadata-enrichment
+# scan) drive request-scoped code paths outside any HTTP request. They must
+# never assume a real Starlette ``Request``: ``request.client`` may not exist
+# at all, so every access has to be defensive.
+
+
+def get_client_ip(request) -> str:
+    """The caller's IP address, or '' when there is no client.
+
+    A background caller has no HTTP client, and a stand-in request may not
+    even carry the attribute, so ``request.client`` is never touched
+    directly.
+    """
+    client = getattr(request, 'client', None)
+    return getattr(client, 'host', None) or ''
+
+
+class BackgroundRequest:
+    """A minimal stand-in for a Starlette ``Request``.
+
+    Covers every attribute the background ingestion paths touch:
+
+    - ``.app.state.*``      - the embedding/reranking functions, redis, ...
+    - ``.state``            - per-request flags
+    - ``.headers.get(...)`` - e.g. ``X-Skip-Provider-URLs``
+    - ``.cookies.get(...)``
+    - ``.method`` / ``.url`` (``.query`` / ``.path``)
+    - ``.client``           - ``None``: there is no HTTP client
+    - ``await .body()``     - an empty body
+    """
+
+    def __init__(self, app, *, method: str = 'POST', path: str = '/api/v1/retrieval/process/file'):
+        self.app = app
+        self.state = SimpleNamespace()
+        self.headers = Headers({})
+        self.cookies = {}
+        self.method = method
+        self.url = URL(path=path)
+        self.client = None
+        self.scope = {}
+        self.query_params = QueryParams({})
+        self.path_params = {}
+
+    async def body(self):
+        return b''
+
+
+# --- Failure classification -------------------------------------------------
+#
+# A background worker has to tell a genuine, permanent rejection (the content
+# itself can never be processed) apart from a failure of the system it runs on
+# (a provider outage, a timeout, a missing dependency, a misconfiguration, or
+# a bug in our own code). Only the first may remove a user's data.
+
+# Exception types that mean our own code is broken, not that the input was
+# rejected.
+INTERNAL_ERROR_TYPES = (
+    AttributeError,
+    AssertionError,
+    ImportError,
+    IndexError,
+    KeyError,
+    NameError,
+    NotImplementedError,
+    RecursionError,
+    SyntaxError,
+    TypeError,
+    UnboundLocalError,
+)
+
+
+def root_cause(exc: BaseException) -> BaseException:
+    """The innermost exception of a chain.
+
+    A handler that re-raises as a different exception type (``raise X from e``)
+    hides the original, so the original is only reachable through
+    ``__cause__`` / ``__context__``.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        nxt = current.__cause__ or current.__context__
+        if nxt is None or nxt is current:
+            break
+        current = nxt
+    return current if current is not None else exc
+
+
+def is_internal_error(exc: BaseException) -> bool:
+    """True when the failure is a bug in our own code rather than a rejection."""
+    return isinstance(root_cause(exc), INTERNAL_ERROR_TYPES)
+
+
+# The error text a link carries when its file's bytes are no longer in
+# storage. The periodic failed-embedding sweep leaves such links alone (a
+# retry cannot help until the bytes are restored); the manual retry
+# endpoint re-queues them.
+MISSING_SOURCE_FILE_ERROR = 'The stored file is missing from storage'
+
+
+def missing_source_file_error(path) -> str:
+    return f'{MISSING_SOURCE_FILE_ERROR}: {path}'
+
+
+def is_missing_source_file(exc: BaseException) -> bool:
+    """True when the failure is a stored file that is no longer in storage.
+
+    The loaders wrap a missing file in ``RuntimeError('Error loading ...')``,
+    so the ``FileNotFoundError`` is only reachable through the cause chain.
+    Such a link can never be embedded from its bytes: retrying it at once is
+    pointless, and it is not a statement about the content, so the file is
+    never removed.
+    """
+    return isinstance(root_cause(exc), FileNotFoundError)
+
+
+def is_permanent_rejection(detail: str, markers: Sequence[str]) -> bool:
+    """True when the message says the content itself can never be processed.
+
+    ``markers`` are the (lower-cased) message fragments that identify such a
+    rejection for the caller.
+    """
+    lowered = str(detail).lower()
+    return any(marker.lower() in lowered for marker in markers)
 
 
 def deep_update(d, u):
@@ -219,6 +350,11 @@ def is_host_blocked(host: Union[str, Sequence[str]], filter_list: list[str] | No
     return any(_host_matches_pattern(h, blocked) for h in hosts for blocked in block_list)
 
 
+def is_empty_reply(message: dict) -> bool:
+    """An assistant reply with nothing in it, such as a failed one. Requests leave these out."""
+    return message.get('role') == 'assistant' and not message.get('content') and not message.get('output')
+
+
 def get_message_list(messages_map, message_id):
     """
     Reconstructs a list of messages in order up to the specified message_id.
@@ -255,7 +391,7 @@ def get_message_list(messages_map, message_id):
 
 
 def get_messages_content(messages: list[dict]) -> str:
-    return '\n'.join([f'{message["role"].upper()}: {get_content_from_message(message)}' for message in messages])
+    return '\n'.join([f'{message["role"].upper()}: {get_content_from_message(message) or ""}' for message in messages])
 
 
 def get_last_user_message_item(messages: list[dict]) -> dict | None:
@@ -373,6 +509,27 @@ def _answer_unanswered_tool_calls(
     return {**assistant_message, 'tool_calls': ordered_calls}, ordered_results
 
 
+def get_tool_results(messages: list[dict], name: str) -> list[str]:
+    """Everything the named tool returned in these messages, oldest first."""
+    call_ids = {
+        tool_call.get('id')
+        for message in messages
+        for tool_call in message.get('tool_calls') or []
+        if (tool_call.get('function') or {}).get('name') == name
+    }
+    return [
+        get_content_from_message(message) or ''
+        for message in messages
+        if message.get('role') == 'tool' and message.get('tool_call_id') in call_ids
+    ]
+
+
+def get_last_tool_result(messages: list[dict], name: str) -> str | None:
+    """What the named tool last returned in these messages, or None if it never did."""
+    results = get_tool_results(messages, name)
+    return results[-1] if results else None
+
+
 def reconcile_tool_pairs(messages: list[dict]) -> list[dict]:
     """Pair up tool_use / tool_result from a reconstructed conversation.
 
@@ -459,8 +616,18 @@ def get_provider_function(item: dict) -> dict:
         function = item
     # Repair only the provider copy; failed calls and their original arguments remain intact.
     function = dict(function)
+    if 'original_arguments' in function:
+        function['arguments'] = function['original_arguments']
+    original_arguments = function.get('arguments')
     if error := prepare_tool_call(function):
         function['arguments'] = JSONCodec.dumps({'error': error})
+    else:
+        try:
+            # A valid JSON object goes back as the model wrote it, so its cached output still matches.
+            if isinstance(JSONCodec.loads(original_arguments), dict):
+                function['arguments'] = original_arguments
+        except (TypeError, ValueError):
+            pass
     return {
         'name': function.get('name', ''),
         'arguments': function['arguments'],
@@ -557,6 +724,8 @@ def convert_output_to_messages(
               (for legacy providers that expect reasoning as tagged content).
             - ``'reasoning_content'``: set as ``reasoning_content`` top-level field
               (for llama.cpp, which routes it via the chat template).
+            - ``'reasoning'``: set as ``reasoning`` top-level field
+              (for vLLM and OpenRouter).
         flatten_tool_images: Move tool output images into a following user
             message for Chat Completions providers.
     """
@@ -567,36 +736,32 @@ def convert_output_to_messages(
     messages = []
     pending_tool_calls = []
     pending_content = []
-    pending_reasoning = []  # Only populated for top-level structured reasoning fields.
-    pending_reasoning_details = []
+    pending_reasoning = {}  # Reasoning fields for the next assistant message.
     pending_tool_image_urls = []
     pending_tool_outputs = []
 
     def flush_pending():
-        nonlocal pending_content, pending_tool_calls, pending_reasoning, pending_reasoning_details
-        if not pending_content and not pending_tool_calls and not pending_reasoning and not pending_reasoning_details:
+        nonlocal pending_content, pending_tool_calls, pending_reasoning
+        if not pending_content and not pending_tool_calls and not pending_reasoning:
             return
 
         message = {
             'role': 'assistant',
-            'content': '\n'.join(pending_content) if pending_content else '',
+            'content': '\n'.join(pending_content) if pending_content else (None if pending_tool_calls else ''),
             **({'tool_calls': pending_tool_calls} if pending_tool_calls else {}),
+            **pending_reasoning,
         }
 
-        if pending_reasoning:
-            if reasoning_format == 'thinking':
-                message['thinking'] = '\n'.join(pending_reasoning)
-            else:
-                message['reasoning_content'] = '\n'.join(pending_reasoning)
-
-        if pending_reasoning_details:
-            message['reasoning_details'] = pending_reasoning_details
+        if reasoning_format in pending_reasoning:
+            message[reasoning_format] = '\n'.join(pending_reasoning[reasoning_format])
+        elif pending_tool_calls and reasoning_format == 'reasoning_content':
+            # DeepSeek rejects a tool call turn without reasoning_content.
+            message['reasoning_content'] = ''
 
         messages.append(message)
         pending_content = []
         pending_tool_calls = []
-        pending_reasoning = []
-        pending_reasoning_details = []
+        pending_reasoning = {}
 
     def flush_tool_images():
         nonlocal pending_tool_image_urls
@@ -705,6 +870,10 @@ def convert_output_to_messages(
             pending_tool_outputs.append(item)
 
         elif item_type == 'reasoning':
+            # Encrypted reasoning only helps the provider if it gets the item back whole.
+            if raw and item.get('encrypted_content'):
+                pending_reasoning.setdefault('reasoning_items', []).append(item)
+
             reasoning_details = item.get('reasoning_details') if raw else None
             if reasoning_details:
                 reasoning_details = reasoning_details if isinstance(reasoning_details, list) else [reasoning_details]
@@ -731,12 +900,12 @@ def convert_output_to_messages(
                     start_tag = item.get('start_tag', '<think>')
                     end_tag = item.get('end_tag', '</think>')
                     pending_content.append(f'{start_tag}{reasoning_text}{end_tag}')
-                elif reasoning_format in {'thinking', 'reasoning_content'}:
+                elif reasoning_format in {'thinking', 'reasoning_content', 'reasoning'}:
                     # Native providers: collect for their top-level reasoning field.
-                    pending_reasoning.append(reasoning_text)
+                    pending_reasoning.setdefault(reasoning_format, []).append(reasoning_text)
 
             if reasoning_details:
-                pending_reasoning_details.extend(reasoning_details)
+                pending_reasoning.setdefault('reasoning_details', []).extend(reasoning_details)
 
         elif item_type == 'open_webui:code_interpreter':
             # Always include code interpreter content so the LLM knows
